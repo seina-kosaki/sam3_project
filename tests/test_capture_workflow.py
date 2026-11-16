@@ -21,8 +21,10 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import replace
+from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -38,7 +40,7 @@ from capture_workflow import main
 from sam3_pipeline.domain.annotation import Assignment, Candidate, MatchResult
 from sam3_pipeline.domain.capture import CaptureError, CaptureSample, InstanceTag, TagPoint
 from sam3_pipeline.domain.confidence import ConfidenceThresholds
-from sam3_pipeline.infrastructure import capture_predictor
+from sam3_pipeline.infrastructure import capture_predictor, review_server
 from sam3_pipeline.infrastructure.annotation_ledger import SqliteAnnotationLedger
 from sam3_pipeline.infrastructure.annotation_store import ANNOTATION_FILE, REVIEWS_DIR, FileAnnotationStore, atomic_json, content_hash, digest_file, read_json
 from sam3_pipeline.infrastructure.capture_source import SqliteCaptureSource
@@ -147,6 +149,9 @@ def test_capture_source_without_session_databases_rejects_input(tmp_path: Path, 
 
     with pytest.raises(CaptureError, match="No session bundles"):
         list(source.iter_samples())
+
+
+
 
 
 def test_capture_source_untagged_session_is_excluded(tmp_path: Path) -> None:
@@ -972,11 +977,124 @@ def test_review_draft_does_not_copy_capture_image(tmp_path: Path) -> None:
     assert read_json(store.root / REVIEWS_DIR / revision / ANNOTATION_FILE)["imagePath"] == sample.source_path
 
 
+def test_initial_draft_publishes_matched_boxes_and_preserves_unresolved_candidates(tmp_path: Path) -> None:
+    """公開可能な対応済みbboxと未解決候補を初期保存から分離する。"""
+    store, _, sample = _draft(tmp_path)
+    candidates = (_candidate(0, 10, 30), _candidate(1, 70, 90))
+    result = MatchResult((Assignment(0, "a", 1),), ("unmatched_candidate:1",))
+
+    revision = store.save_draft(sample, candidates, result, "multiple-candidate-prediction", "multiple-candidate-matching")
+    annotation = read_json(store.root / REVIEWS_DIR / revision / ANNOTATION_FILE)
+
+    assert annotation["tag_review_version"] == 1
+    assert len(annotation["shapes"]) == 1
+    assert annotation["shapes"][0]["label"] == "a"
+    assert annotation["shapes"][0]["tag_assignment"] == {"instrument_uid": "a", "instance_no": 1}
+    assert annotation["shapes"][0]["points"] == [[10.0, 10.0], [30.0, 90.0]]
+    assert annotation["shapes"][0]["group_id"] == 0
+    assert json.loads(annotation["shapes"][0]["description"]) == {"score": 0.9, "instance_no": 1}
+    assert len(annotation["review_candidates"]) == 1
+    unresolved = annotation["review_candidates"][0]
+    assert unresolved["label"] == "__unresolved__"
+    assert unresolved["tag_assignment"] is None
+    assert unresolved["points"] == [[70.0, 10.0], [90.0, 90.0]]
+    assert unresolved["group_id"] == 1
+    assert json.loads(unresolved["description"]) == {"score": 0.9, "instance_no": None}
+
+    server = BatchReviewServer(store, ConfidenceThresholds(0.65, 0.85), (sample,))
+    server._set_reviewed({"revision": revision, "reviewed": True})
+    manifest = server._publish({"reviewer": "operator", "confirm_complete": True, "session_id": sample.session_id})
+    record = read_json(manifest)["samples"][0]
+    published_annotation = read_json(manifest.parent / record["annotation"])
+
+    assert len(published_annotation["shapes"]) == 1
+    assert published_annotation["shapes"][0]["label"] == "a"
+    assert published_annotation["review_candidates"] == annotation["review_candidates"]
+
+
+def test_save_draft_migrates_only_unmodified_legacy_initial_annotation(tmp_path: Path) -> None:
+    """再実行時、初期生成物と完全一致する旧草案だけを自動移行する。"""
+    store, revision, sample = _draft(tmp_path)
+    annotation_path = store.root / REVIEWS_DIR / revision / ANNOTATION_FILE
+    annotation = read_json(annotation_path)
+    annotation["shapes"].extend(annotation.pop("review_candidates"))
+    annotation.pop("tag_review_version")
+    for shape in annotation["shapes"]:
+        shape.pop("tag_assignment")
+    atomic_json(annotation_path, annotation)
+    metadata = read_json(store.root / "drafts" / revision / "metadata.json")
+    candidates = (_candidate(0, 10, 30),)
+    result = ScipyInstanceMatcher(MatchSettings(0.03, 0.05)).match(sample, candidates)
+
+    returned_revision = store.save_draft(
+        sample,
+        candidates,
+        result,
+        metadata["prediction_key"],
+        metadata["matching_signature"],
+    )
+
+    migrated = read_json(annotation_path)
+    assert returned_revision == revision
+    assert migrated["tag_review_version"] == 1
+    assert len(migrated["shapes"]) == 1
+    assert migrated["shapes"][0]["tag_assignment"] == {"instrument_uid": "a", "instance_no": 1}
+
+
+def test_save_draft_does_not_migrate_edited_legacy_annotation(tmp_path: Path) -> None:
+    """bboxが一箇所でも編集されていたら旧形式の内容を変更しない。"""
+    store, revision, sample = _draft(tmp_path)
+    annotation_path = store.root / REVIEWS_DIR / revision / ANNOTATION_FILE
+    annotation = read_json(annotation_path)
+    annotation["shapes"].extend(annotation.pop("review_candidates"))
+    annotation.pop("tag_review_version")
+    for shape in annotation["shapes"]:
+        shape.pop("tag_assignment")
+    annotation["shapes"][0]["points"][0][0] = CORRECTED_LEFT
+    atomic_json(annotation_path, annotation)
+    metadata = read_json(store.root / "drafts" / revision / "metadata.json")
+    candidates = (_candidate(0, 10, 30),)
+    result = ScipyInstanceMatcher(MatchSettings(0.03, 0.05)).match(sample, candidates)
+
+    store.save_draft(sample, candidates, result, metadata["prediction_key"], metadata["matching_signature"])
+
+    saved = read_json(annotation_path)
+    assert "tag_review_version" not in saved
+    assert saved["shapes"][0]["points"][0][0] == CORRECTED_LEFT
+
+
+def test_save_draft_does_not_migrate_reviewed_legacy_annotation(tmp_path: Path) -> None:
+    """内容が初期値と一致しても確認済みなら自動移行を見送る。"""
+    store, revision, sample = _draft(tmp_path)
+    annotation_path = store.root / REVIEWS_DIR / revision / ANNOTATION_FILE
+    annotation = read_json(annotation_path)
+    annotation["shapes"].extend(annotation.pop("review_candidates"))
+    annotation.pop("tag_review_version")
+    for shape in annotation["shapes"]:
+        shape.pop("tag_assignment")
+    atomic_json(annotation_path, annotation)
+    atomic_json(store.root / "review_progress.json", {revision: {"reviewed": True}})
+    metadata = read_json(store.root / "drafts" / revision / "metadata.json")
+    candidates = (_candidate(0, 10, 30),)
+    result = ScipyInstanceMatcher(MatchSettings(0.03, 0.05)).match(sample, candidates)
+
+    store.save_draft(sample, candidates, result, metadata["prediction_key"], metadata["matching_signature"])
+
+    saved = read_json(annotation_path)
+    assert "tag_review_version" not in saved
+    assert saved["shapes"] == annotation["shapes"]
+
+
 def test_batch_review_save_allows_unresolved_draft_label(tmp_path: Path) -> None:
     """Keep a partial review editable while final approval remains strict."""
     store, revision, _ = _draft(tmp_path)
     annotation = read_json(store.root / REVIEWS_DIR / revision / ANNOTATION_FILE)
+    annotation.pop("tag_review_version")
+    annotation.pop("review_candidates")
+    for shape in annotation["shapes"]:
+        shape.pop("tag_assignment")
     annotation["shapes"][0]["label"] = "__unresolved__"
+    atomic_json(store.root / REVIEWS_DIR / revision / ANNOTATION_FILE, annotation)
     review_server = BatchReviewServer(store, ConfidenceThresholds(0.65, 0.85), tuple(store.capture_source.iter_samples()))
 
     review_server._save_annotation({"revision": revision, "annotation": annotation})
@@ -1036,7 +1154,7 @@ def test_approve_unresolved_label_rejects_input(tmp_path: Path) -> None:
     data["shapes"][0]["label"] = "__unresolved__"
     atomic_json(path, data)
 
-    with pytest.raises(CaptureError, match="Resolve all shapes"):
+    with pytest.raises(CaptureError, match="unresolved"):
         store.approve(revision, "reviewer", confirm_complete=True)
 
 
@@ -1175,7 +1293,7 @@ def test_approve_nonrectangle_shape_rejects_conversion(tmp_path: Path, shape_typ
     data["shapes"][0]["shape_type"] = shape_type
     atomic_json(path, data)
 
-    with pytest.raises(CaptureError, match="rectangles"):
+    with pytest.raises(CaptureError, match="shape_type"):
         store.approve(revision, "reviewer", confirm_complete=True)
 
 
@@ -1223,6 +1341,124 @@ def test_publish_partial_then_additional_without_duplicates(tmp_path: Path) -> N
     with pytest.raises(CaptureError, match="公開対象が0件"):
         server._publish(payload)
     assert sorted(path.name for path in (store.root / "exports").iterdir()) == ["session_a", "session_a+002"]
+
+
+class _PostRequest:
+    """テストでレビューHTTPハンドラーへJSON要求を渡す。"""
+
+    def __init__(self, path: str, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.path = path
+        self.headers = {"Content-Length": str(len(body))}
+        self.rfile = io.BytesIO(body)
+        self.wfile = io.BytesIO()
+        self.status = 200
+
+    def send_response(self, status: int) -> None:
+        self.status = status
+
+    def send_header(self, _name: str, _value: str) -> None:
+        return
+
+    def end_headers(self) -> None:
+        return
+
+    def response_json(self) -> dict[str, Any]:
+        return json.loads(self.wfile.getvalue())
+
+
+def test_reviewed_batch_http_selects_server_targets_once_and_preserves_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTTP一括確認はサーバー一覧を1回だけ読み、bboxありの現行対象だけ保存する。"""
+    store, first, second, server = _same_session_pair(tmp_path)
+    server._set_reviewed({"revision": first, "reviewed": False, "allow_empty": True, "exception_note": "keep note"})
+    server._set_reviewed({"revision": second, "reviewed": False})
+    empty_annotation_path = store.root / "reviews" / second / "annotation.json"
+    empty_annotation = read_json(empty_annotation_path)
+    empty_annotation["shapes"] = []
+    atomic_json(empty_annotation_path, empty_annotation)
+
+    original_items = server._items
+    item_reads = 0
+
+    def count_items(*, progress: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        nonlocal item_reads
+        item_reads += 1
+        return original_items(progress=progress)
+
+    monkeypatch.setattr(server, "_items", count_items)
+    request = _PostRequest("/api/reviewed/batch", {"session_id": "session_a"})
+
+    server._handle_post(request)  # type: ignore[arg-type]
+
+    assert request.status == HTTPStatus.OK
+    assert request.response_json() == {"confirmed": 1, "failed": []}
+    assert item_reads == 1
+    states = {item["revision"]: item for item in server._items()}
+    assert states[first]["reviewed"] and states[first]["allow_empty"]
+    assert states[first]["exception_note"] == "keep note"
+    assert not states[second]["reviewed"]
+
+    empty_request = _PostRequest("/api/reviewed/batch", {"session_id": "session_a"})
+    server._handle_post(empty_request)  # type: ignore[arg-type]
+    assert empty_request.status == HTTPStatus.OK
+    assert empty_request.response_json() == {"confirmed": 0, "failed": []}
+
+    invalid_request = _PostRequest("/api/reviewed/batch", {"session_id": "../invalid"})
+    server._handle_post(invalid_request)  # type: ignore[arg-type]
+    assert invalid_request.status == HTTPStatus.BAD_REQUEST
+    assert "error" in invalid_request.response_json()
+
+
+def test_reviewed_batch_reports_partial_persistence_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """画像別の保存失敗では成功分だけ確認し、失敗分の状態を復元する。"""
+    store, first, second, server = _same_session_pair(tmp_path)
+    server._set_reviewed({"revision": first, "reviewed": False, "allow_empty": True, "exception_note": "preserve"})
+    server._set_reviewed({"revision": second, "reviewed": False, "exception_note": "also preserve"})
+    original_record = store.record_review_state
+
+    def fail_second_confirmation(revision: str, reviewed: bool) -> None:
+        if revision == second and reviewed:
+            raise OSError("simulated ledger failure")
+        original_record(revision, reviewed)
+
+    monkeypatch.setattr(store, "record_review_state", fail_second_confirmation)
+    original_items = server._items
+    item_reads = 0
+
+    def count_items(*, progress: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        nonlocal item_reads
+        item_reads += 1
+        return original_items(progress=progress)
+
+    original_atomic_json = review_server.atomic_json
+    progress_writes = 0
+
+    def count_progress_writes(path: Path, data: Any) -> None:
+        nonlocal progress_writes
+        if path.name == "review_progress.json":
+            progress_writes += 1
+        original_atomic_json(path, data)
+
+    monkeypatch.setattr(server, "_items", count_items)
+    monkeypatch.setattr(review_server, "atomic_json", count_progress_writes)
+
+    result = server._confirm_session_reviewed({"session_id": "session_a"})
+
+    assert result == {
+        "confirmed": 1,
+        "failed": [{"revision": second, "error": "simulated ledger failure"}],
+    }
+    assert item_reads == 1
+    assert progress_writes == 1
+    states = {item["revision"]: item for item in server._items()}
+    assert states[first]["reviewed"] and states[first]["allow_empty"]
+    assert states[first]["exception_note"] == "preserve"
+    assert not states[second]["reviewed"]
+    assert states[second]["exception_note"] == "also preserve"
 
 
 def test_publish_edit_clears_yolo_review_and_holds_changed_published_version(tmp_path: Path) -> None:
