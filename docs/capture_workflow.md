@@ -1,6 +1,8 @@
 # 撮影 → 半自動アノテーション → YOLO学習
 
 > 現行のレビュー手順と追加仕様: [レビューUI改善仕様](review_ui_improvements.md)と[YOLO部分公開契約](contracts/yolo_publication.md)を参照。YOLO一括確認・候補に応じた保存、DINOタグ単位の部分保存、2026-11-13合意の一括確認APIは実装・自動テスト済みで、手動確認待ち。公開済み変更版の扱いは保留中。
+>
+> SAM3へのYOLO bbox入力を追加する場合は[合意済み仕様](sam3_yolo_bbox_inference.md)を参照する。公開契約はSAM3推論結果だけを公開対象とする既存範囲を維持し、追加の契約変更は不要。
 
 ## 対象と前提
 
@@ -8,10 +10,10 @@
 - 撮影APIはセッションごとにDBを作成する。SAM3の入力は各セッションの撮影・タグ表を正本とし、ルート直下の旧`metadata.sqlite3`は読み込まない。旧DBへのフォールバック・移行・削除は行わない。
 - 撮影・推論原本・レビュー・承認台帳・公開状態は、すべて所属セッションDBを正本とする。SAM3の通常CLIはルート直下の旧単一DBを必要としない。今回の対応はSAM3側の保存までであり、DINOv3・YOLO側のセッション横断読み取りと日次レポートJSONの形式は変更しない。
 - `tag_status=tagged` の画像だけを取り込む。撮影直後の未タグ画像は推論対象にしない。
-- SAM3には全画像で同じテキストを1回だけ与える。器具名別推論、フォールバック、タグ点を入力した追加推論は行わない。
+- SAM3には全画像で同じテキストプロンプトを使う。器具名別推論やタグ点を入力した追加推論は行わない。YOLO bbox入力の有効化と、正常なYOLO検出0件時のテキスト単独推論へのフォールバックは[YOLO bbox入力仕様](sam3_yolo_bbox_inference.md)に従う。
 - タグは推論後の「マスク候補 → 器具UID」の対応付けに使用する。共通プロンプトによる全器具の検出は保証されない。
 - 最初の対象タスクはYOLOの矩形物体検出。polygon・point形状を学習用矩形として誤変換しない。
-- Python 3.12を使う。SAM3とYOLOは各プロジェクトのuv環境を分離したまま実行する。
+- Python 3.12を使う。YOLO bboxをSAM3推論で使う場合は、SAM3実行環境に`ultralytics`をインストールする。YOLOの学習環境は引き続き分離する。
 
 ## 設定
 
@@ -20,18 +22,44 @@
 | 項目 | 用途 |
 |---|---|
 | `capture_root` | 撮影APIの `IC_DATA_DIR`。画像の `images.path` はこのルート基準 |
+| `targets` | 任意。`date`必須、`session_id`任意の日付・セッション対象条件。複数条件はORで、同じDBは一度だけ処理する。指定時は入力・現行性確認・レビュー/推論の保存先を対象DBに限定する |
 | `output_root` | 撮影データと分離したアノテーション作業領域 |
 | `mask_root` | `capture_root`内の物体別mask PNG保存先。省略時は`capture_root/annotations/sam3` |
 | `checkpoint` | 任意のローカルSAM3重み。`null` の場合はSAM3モデルビルダーがHugging Faceから取得する |
 | `bpe_path` | 明示指定しない場合はインストール済みSAM3の語彙ファイル |
 | `prompt` | 全画像共通のテキスト。初期値は `surgical instrument` |
 | `min_score` | SAM3 processorと出力候補に適用する閾値 |
+| `use_yolo` | SAM3推論へ検出bboxを渡すか。初期値は `false`。`true`時だけYOLO推論を実行する |
+| `yolo_confidence` | YOLO検出のconfidence閾値。初期値は `0.8`。有効値は `0`以上`1`以下 |
+| YOLO重み設定 | `use_yolo=true`時は `src/configs/settings_yolo.yaml` を使用し、指定された重みファイルの内容hashをキャッシュ署名に含める |
 | `matching.max_distance` | 中心点からマスクまでの許容距離。画像対角長に対する比率 |
 | `matching.ambiguity_margin` | 対応付け候補のコスト差が小さい場合に確定を保留する閾値 |
 | `review_confidence.medium_score` | 中信頼度として扱う最低SAM3スコア |
 | `review_confidence.high_score` | 高信頼度として扱う最低SAM3スコア。タグ点がbbox内で、対応が曖昧でないことも必要 |
 
 各セッションSQLiteの`tagged`行と`images.path`がアノテーション対象を決める。`capture_root`にはDBファイルやセッションディレクトリではなく、共有データルートを指定する。画像パスも引き続きこのルートを基準に解決する。レビュー画面は起動時点の対象集合に固定し、後から追加された画像は次回起動で取り込む。別PCのデータを使う場合も、そのPCの`IC_DATA_DIR`を本設定の`capture_root`に指定する。
+
+`targets`を設定すると、推論・選択一覧・SQL上の現行性確認はその範囲のセッションDBだけを参照する。各条件は`{"date":"YYYY-MM-DD"}`または`{"date":"YYYY-MM-DD","session_id":"session_001"}`で、条件の組み合わせはORである。日付は実在する日付、セッションIDは英数字で始まる英数字・`.`・`_`・`-`の80文字以内に限る。条件の一部でも対応DBがない場合や、`targets`が空・不正な場合はエラーとして停止する。`targets`キーを省略した場合だけ従来どおり全セッションDBを対象とする。
+
+`capture.json`では、次のように`targets`を追加する。
+
+```json
+{
+  "capture_root": "../../../shared_data/",
+  "output_root": "../../../annotation_work",
+  "targets": [
+    {
+      "date": "2026-11-24"
+    },
+    {
+      "date": "2026-11-25",
+      "session_id": "session_001"
+    }
+  ]
+}
+```
+
+この例では、`2026-11-24`の全セッションと、`2026-11-25`の`session_001`だけが対象になる。特定セッションだけに絞る場合は、`date`と`session_id`を指定する。日付ごとの全セッションを対象にする場合は、`session_id`を省略する。`targets`には実際に使う他の設定項目（`mask_root`、モデル設定、`matching`、`review_confidence`など）もそのまま含める。
 
 個別画像の再取得と現行性確認も所属セッションDBを参照する。タグ版が変われば古い入力は現行と扱わず、画像行・DB・画像原本の削除、未タグ化も検出する。セッションDBが一つもない場合、DB破損・スキーマ不整合・画像の不正やハッシュ不一致はエラーとし、不正DBや不正画像では対象DBを明示して処理を停止する。異常なセッションを黙って除外して続行しない。
 
@@ -102,6 +130,7 @@ annotation_work/
 
 キャッシュは画像・重み・プロンプト・閾値・実装識別情報から決定する。
 タグ更新や対応付け設定だけの変更ではモデル候補を再利用する。
+YOLOを使う場合は利用有無・confidence・`settings_yolo.yaml`から解決した重みファイル内容hashも署名に含めるため、YOLOあり／なしや異なるYOLO重みのキャッシュを混同しない。YOLO推論が正常終了して検出0件ならテキスト単独推論へ進むが、YOLO推論自体の失敗は明示的な失敗とし、SAM3単独推論へ切り替えない。詳細は[YOLO bbox入力仕様](sam3_yolo_bbox_inference.md)を参照。
 再実行は同じレビューJSONを上書きしない。タグが更新されると別リビジョンができ、旧承認の新規出力を拒否する。
 
 ### 推論原本のSQL・PNG保存と移行
