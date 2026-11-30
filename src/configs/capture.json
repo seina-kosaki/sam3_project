@@ -58,7 +58,7 @@
   "min_score": 0.5,
 
   "use_yolo": true,
-  "yolo_confidence": 0.8,
+  "yolo_confidence": 0.5,
   "sqlite_timeout": 10.0,
   "matching": {
     "max_distance": 0.03,
