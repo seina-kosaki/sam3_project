@@ -57,7 +57,7 @@ def test_target_conditions_use_or_and_deduplicate_matching_databases(tmp_path: P
         tmp_path,
         timeout=1.0,
         targets=[
-            {"date": "2026-10-23"},
+            {"date": "2026-10-23", "session_ids": ["session_a", "session_b"]},
             {"date": "2026-10-23", "session_id": "session_a"},
             {"date": "2026-10-24", "session_id": "session_c"},
         ],
@@ -78,6 +78,10 @@ def test_target_conditions_use_or_and_deduplicate_matching_databases(tmp_path: P
         [{"date": "2026-02-30"}],
         [{"date": "2026-10-23", "session_id": "../outside"}],
         [{"date": "2026-10-23", "session_id": None}],
+        [{"date": "2026-10-23", "session_ids": []}],
+        [{"date": "2026-10-23", "session_ids": "session_a"}],
+        [{"date": "2026-10-23", "session_ids": ["../outside"]}],
+        [{"date": "2026-10-23", "session_id": "session_a", "session_ids": ["session_b"]}],
         [{"date": "2026-10-23", "extra": "value"}],
     ],
 )
@@ -93,7 +97,7 @@ def test_each_target_condition_must_match_an_existing_database(tmp_path: Path) -
     source = SqliteCaptureSource(
         tmp_path,
         timeout=1.0,
-        targets=[{"date": "2026-10-23"}, {"date": "2026-10-23", "session_id": "session_missing"}],
+        targets=[{"date": "2026-10-23", "session_ids": ["session_a", "session_missing"]}],
     )
 
     with pytest.raises(CaptureError, match="session_missing"):
@@ -112,7 +116,7 @@ def test_capture_workflow_applies_configured_target_to_review_samples(tmp_path: 
             {
                 "capture_root": str(tmp_path),
                 "output_root": str(tmp_path.parent / f"{tmp_path.name}_output"),
-                "targets": [{"date": "2026-10-23", "session_id": "session_selected"}],
+                "targets": [{"date": "2026-10-23", "session_ids": ["session_selected"]}],
                 "matching": {"max_distance": 0.03, "ambiguity_margin": 0.05},
                 "review_confidence": {"medium_score": 0.65, "high_score": 0.85},
             }

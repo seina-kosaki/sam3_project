@@ -71,7 +71,7 @@ class SqliteCaptureSource:
             raise CaptureError("capture.json targets must contain at least one date condition")
         validated: list[tuple[str, str | None]] = []
         for index, target in enumerate(value):
-            if not isinstance(target, dict) or set(target) - {"date", "session_id"}:
+            if not isinstance(target, dict) or set(target) - {"date", "session_id", "session_ids"}:
                 raise CaptureError(f"capture.json targets[{index}] is invalid")
             capture_date = target.get("date")
             if not isinstance(capture_date, str) or DATE_PATTERN.fullmatch(capture_date) is None:
@@ -81,12 +81,29 @@ class SqliteCaptureSource:
             except ValueError as error:
                 raise CaptureError(f"capture.json targets[{index}].date must be a real date") from error
             has_session_id = "session_id" in target
+            has_session_ids = "session_ids" in target
+            if has_session_id and has_session_ids:
+                raise CaptureError(f"capture.json targets[{index}] cannot combine session_id and session_ids")
             session_id = target.get("session_id")
             if has_session_id and (
                 not isinstance(session_id, str) or SESSION_ID_PATTERN.fullmatch(session_id) is None
             ):
                 raise CaptureError(f"capture.json targets[{index}].session_id must be a safe session ID")
-            validated.append((capture_date, session_id))
+            if has_session_ids:
+                session_ids = target.get("session_ids")
+                if not isinstance(session_ids, list) or not session_ids:
+                    raise CaptureError(f"capture.json targets[{index}].session_ids must be a non-empty list")
+                for session_index, requested_session_id in enumerate(session_ids):
+                    if (
+                        not isinstance(requested_session_id, str)
+                        or SESSION_ID_PATTERN.fullmatch(requested_session_id) is None
+                    ):
+                        raise CaptureError(
+                            f"capture.json targets[{index}].session_ids[{session_index}] must be a safe session ID"
+                        )
+                    validated.append((capture_date, requested_session_id))
+            else:
+                validated.append((capture_date, session_id))
         return tuple(validated)
 
     def databases(self) -> list[Path]:
