@@ -254,6 +254,7 @@ def _predictor_for_inference(
 
     class FakeYolo:
         def infer(self, _image: np.ndarray) -> list[dict[str, object]]:
+            image_events.append("yolo")
             if yolo_error is not None:
                 raise yolo_error
             return yolo_detections or []
@@ -287,7 +288,7 @@ def test_infer_passes_all_valid_yolo_boxes_and_returns_sam3_candidate(
 
     candidates = predictor.infer(sample)
 
-    assert len(image_events) == 1
+    assert image_events == ["encode", "yolo"]
     assert calls[0][2] == "metal tool"
     assert calls[0][3] == {
         "gt_boxes": [
@@ -298,6 +299,54 @@ def test_infer_passes_all_valid_yolo_boxes_and_returns_sam3_candidate(
     }
     assert len(candidates) == 1
     assert candidates[0].box == (4.0, 5.0, 12.0, 15.0)
+
+
+def test_infer_with_diagnostics_reuses_the_yolo_inference(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Expose the accepted YOLO result without running the detector twice."""
+    predictor, calls, image_events = _predictor_for_inference(
+        monkeypatch,
+        use_yolo=True,
+        yolo_detections=[
+            {"xyxy": [1.0, 2.0, 20.0, 15.0], "confidence": 0.73},
+            {"xyxy": [1.0, 2.0, float("nan"), 15.0], "confidence": 0.4},
+        ],
+    )
+
+    candidates, yolo_detections = predictor.infer_with_diagnostics(_sample_with_image(tmp_path))
+
+    assert image_events.count("yolo") == 1
+    assert len(calls) == 1
+    assert len(candidates) == 1
+    assert yolo_detections == (capture_predictor.YoloDiagnostic((1.0, 2.0, 20.0, 15.0), 0.73),)
+
+
+def test_infer_converts_capture_rgb_image_to_yolo_bgr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pass the same channel order as cv2.imread to Ultralytics."""
+    predictor, _, _ = _predictor_for_inference(
+        monkeypatch,
+        use_yolo=True,
+        yolo_detections=[],
+    )
+    received_images: list[np.ndarray] = []
+
+    class RecordingYolo:
+        def infer(self, image: np.ndarray) -> list[dict[str, object]]:
+            received_images.append(image)
+            return []
+
+    predictor.yolo_detector = RecordingYolo()
+    predictor.infer(_sample_with_image(tmp_path))
+
+    assert len(received_images) == 1
+    yolo_image = received_images[0]
+    assert yolo_image.dtype == np.uint8
+    assert yolo_image.shape == (20, 30, 3)
+    assert yolo_image[0, 0].tolist() == [56, 34, 12]
+    assert yolo_image.flags.c_contiguous
 
 
 def test_infer_falls_back_to_text_for_zero_yolo_boxes(

@@ -124,6 +124,7 @@ logs/
 tmp/
 temp/
 docs/_build/
+src/tests/output/
 
 # ==============================================================================
 # System & Secrets

@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.metadata
 import importlib.util
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,14 @@ if TYPE_CHECKING:
 PREDICTOR_VERSION = "single-prompt-capture-v2"
 HF_CHECKPOINT_SOURCE = "facebook/sam3/sam3.pt"
 BOX_COORDINATE_COUNT = 4
+
+
+@dataclass(frozen=True)
+class YoloDiagnostic:
+    """Keep the accepted YOLO geometry and score from the same inference."""
+
+    box: tuple[float, float, float, float]
+    score: float | None
 
 
 class Sam3CapturePredictor:
@@ -138,13 +147,30 @@ class Sam3CapturePredictor:
                 raise CaptureError(f"YOLO model initialization failed: {error}") from error
 
     def infer(self, sample: CaptureSample) -> tuple[Candidate, ...]:
-        """Run one text detection and validate its geometry against the raw image.
+        """Return SAM3 candidates from one inference pass.
 
         Args:
             sample: RGB image with recorded hash and dimensions.
 
         Returns:
             Generic mask candidates, including an empty result on missed detections.
+
+        Raises:
+            CaptureError: Source contents, inference, or result geometry is invalid.
+        """
+        candidates, _ = self.infer_with_diagnostics(sample)
+        return candidates
+
+    def infer_with_diagnostics(
+        self, sample: CaptureSample
+    ) -> tuple[tuple[Candidate, ...], tuple[YoloDiagnostic, ...]]:
+        """Return candidates and accepted YOLO detections from the same inference.
+
+        Args:
+            sample: RGB image with recorded hash and dimensions.
+
+        Returns:
+            SAM3 candidates and the validated YOLO boxes used as visual prompts.
 
         Raises:
             CaptureError: Source contents, inference, or result geometry is invalid.
@@ -158,15 +184,22 @@ class Sam3CapturePredictor:
                 image = raw.convert("RGB")
             if image.size != (sample.width, sample.height):
                 raise CaptureError("Capture metadata dimensions differ from RGB image")
+            yolo_diagnostics: tuple[YoloDiagnostic, ...] = ()
             with self.engine.inference_context():
                 state = self.engine.encode(image)
                 if self.use_yolo:
                     assert self.yolo_detector is not None
                     try:
-                        yolo_detections = self.yolo_detector.infer(np.asarray(image, dtype=np.uint8))
+                        rgb_image = np.asarray(image, dtype=np.uint8)
+                        # Ultralytics treats ndarray inputs as OpenCV-style BGR.
+                        yolo_image = rgb_image[..., ::-1].copy()
+                        yolo_detections = self.yolo_detector.infer(yolo_image)
                     except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
                         raise CaptureError(f"YOLO inference failed for {sample.key}: {error}") from error
-                    gt_boxes = _valid_yolo_boxes(yolo_detections, sample.width, sample.height)
+                    yolo_diagnostics = tuple(
+                        _valid_yolo_detections(yolo_detections, sample.width, sample.height)
+                    )
+                    gt_boxes = [detection.box for detection in yolo_diagnostics]
                     if gt_boxes:
                         detections = self.engine.detect(image, state, self.prompt, gt_boxes=gt_boxes)
                     else:
@@ -187,14 +220,16 @@ class Sam3CapturePredictor:
                 if box[0] >= box[2] or box[1] >= box[3] or not mask.any():
                     continue
                 candidates.append(Candidate(index, box, detection.score, ArrayMask(mask)))
-            return tuple(candidates)
+            return tuple(candidates), yolo_diagnostics
         except (OSError, RuntimeError, ValueError, ImportError) as error:
             raise CaptureError(f"SAM3 inference failed for {sample.key}: {error}") from error
 
 
-def _valid_yolo_boxes(detections: list[dict[str, object]], width: int, height: int) -> list[tuple[float, float, float, float]]:
-    """Clip usable YOLO boxes to the image and discard malformed detections."""
-    valid_boxes = []
+def _valid_yolo_detections(
+    detections: list[dict[str, object]], width: int, height: int
+) -> list[YoloDiagnostic]:
+    """Clip usable YOLO detections and keep their scores for diagnostics."""
+    valid_detections = []
     for detection in detections:
         coordinates = detection.get("xyxy")
         if not isinstance(coordinates, (list, tuple)) or len(coordinates) != BOX_COORDINATE_COUNT:
@@ -208,5 +243,13 @@ def _valid_yolo_boxes(detections: list[dict[str, object]], width: int, height: i
         clipped = (max(0.0, xmin), max(0.0, ymin), min(float(width), xmax), min(float(height), ymax))
         if clipped[0] >= clipped[2] or clipped[1] >= clipped[3]:
             continue
-        valid_boxes.append(clipped)
-    return valid_boxes
+        confidence = detection.get("confidence")
+        score = None
+        if (
+            isinstance(confidence, (int, float))
+            and not isinstance(confidence, bool)
+            and math.isfinite(confidence)
+        ):
+            score = float(confidence)
+        valid_detections.append(YoloDiagnostic(clipped, score))
+    return valid_detections
